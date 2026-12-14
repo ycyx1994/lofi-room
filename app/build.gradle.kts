@@ -35,8 +35,8 @@ android {
         applicationId = "com.lofiroom.tv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.9.5"
+        versionCode = 16
+        versionName = "1.9.6"
     }
 
     signingConfigs {
