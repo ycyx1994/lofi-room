@@ -12,10 +12,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 供应链校验：比对 gradlew / gradle-wrapper.jar 官方已知指纹，防止构建入口被篡改
-      - uses: gradle/actions/wrapper-validation@v3
+      - uses: gradle/actions/wrapper-validation@v6
 
       # tag ↔ versionName 一致性：推 v1.9.3 标签时，构建出的 APK 必须是 versionName 1.9.3。
       # 否则会像 v1.9.2 那样「tag 与版本号不符」→ 站点/更新判定与哈希闸错乱 → 无限更新循环。
@@ -37,12 +37,12 @@ jobs:
           fi
           echo "✓ tag $TAG 与 versionName $VN 一致（versionCode $VC）"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: 恢复签名密钥（仓库 Secrets 注入，任何机器出包签名一致）
         # Secrets 一律走 env: 映射 + 环境变量引用，不以内联表达式落进脚本正文（日志/报错不回显明文）
@@ -89,7 +89,7 @@ jobs:
         if: always()
         run: rm -rf keystore keystore.properties
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lofiroom-release
           path: |
@@ -107,7 +107,7 @@ jobs:
 
       - name: 创建 Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             lofiroom-*.apk

@@ -29,7 +29,7 @@ class UpdateTestReceiver : BroadcastReceiver() {
                     val apk = explicit?.let(::File)
                         ?: File(File(app.getExternalFilesDir(null) ?: app.filesDir, "updates"), "update-test.apk")
                     if (!apk.isFile) return@Thread
-                    // 三道闸：可解析+包名一致 / 签名一致 / 归档 versionCode ≥ 当前
+                    // 三道闸：可解析+包名一致 / 签名一致 / 归档 versionCode 严格大于当前（#4 收紧，同号重打包拒收）
                     val ok = UpdateChecker.verify(app, apk) &&
                         UpdateChecker.sameSigner(app, apk) &&
                         UpdateChecker.notOlder(app, apk)

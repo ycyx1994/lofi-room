@@ -74,7 +74,8 @@ object UpdateChecker {
         ""
     }
 
-    /** 下载 URL 白名单：只放行 https + 已知分发域。github.com / githubusercontent.com 是 GitHub 控制的域
+    /** 网络请求目标白名单（APK 下载逐跳 + version.txt/哈希旁文件等文本拉取共用，REVIEW-2026-12-14 #2）：
+     *  只放行 https + 已知分发域。github.com / githubusercontent.com 是 GitHub 控制的域
      *  （外人拿不到子域，保留通配即可），R2 只放行本项目镜像桶 host。API 返回的 browser_download_url 是外部输入，
      *  不校验直入候选 = 被劫持 API 可把包指到任意主机。 */
     private val APK_URL_HOST_RE: Regex = run {
@@ -82,8 +83,8 @@ object UpdateChecker {
         if (MIRROR_HOST.isEmpty()) Regex(gh) else Regex("$gh|^${Regex.escape(MIRROR_HOST)}$")
     }
 
-    /** URL 是否可信下载源：https 且 host 过白名单（端口只许默认 443） */
-    fun isTrustedApkUrl(url: String): Boolean = try {
+    /** URL 是否可信网络请求目标：https 且 host 过白名单（端口只许默认 443） */
+    fun isTrustedUrl(url: String): Boolean = try {
         val u = URL(url)
         u.protocol == "https" &&
             (u.port == -1 || u.port == 443) &&
@@ -189,7 +190,7 @@ object UpdateChecker {
                 val name = a.optString("name")
                 val url = a.optString("browser_download_url")
                 // 域名白名单（https + github/githubusercontent/r2.dev）：不信任 API 返回的任意下载地址
-                if (!isTrustedApkUrl(url)) continue
+                if (!isTrustedUrl(url)) continue
                 if (name.endsWith(".apk") && apkUrl.isEmpty()) {
                     apkUrl = url
                     apkSize = a.optLong("size")
@@ -214,18 +215,33 @@ object UpdateChecker {
         }
     }
 
+    /**
+     * 拉取文本资源（version.txt / notes / 哈希旁文件 / GitHub API）。
+     * REVIEW-2026-12-14 #2：与 [download] 同口径——不走自动重定向，逐跳校验 [isTrustedUrl]、跳数封顶
+     * [MAX_REDIRECTS]。哈希旁文件是哈希闸的信任根，不能被劫持源 302 到白名单外的主机取“假哈希”。
+     */
     private fun httpText(url: String): String? {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
-            conn.setRequestProperty("User-Agent", "LofiRoom-TV")
-            if (conn.responseCode != 200) return null
-            conn.inputStream.use { it.readBounded(TEXT_MAX_BYTES) } // 版本/说明/哈希文本超 256KB 截断
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn.disconnect()
+        var cur = url
+        var hops = 0
+        while (true) {
+            if (!isTrustedUrl(cur)) return null
+            val conn = URL(cur).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.instanceFollowRedirects = false // 逐跳校验，不走自动跟随
+                conn.setRequestProperty("User-Agent", "LofiRoom-TV")
+                val code = conn.responseCode
+                if (code == 200) return conn.inputStream.use { it.readBounded(TEXT_MAX_BYTES) } // 超 256KB 截断
+                if (code !in 301..308) return null
+                val loc = conn.getHeaderField("Location") ?: return null
+                if (++hops > MAX_REDIRECTS) return null
+                cur = URL(URL(cur), loc).toString() // 解析相对 Location，回环重验白名单
+            } catch (_: Exception) {
+                return null
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 
@@ -373,11 +389,11 @@ object UpdateChecker {
             if (part.length() > maxBytes) return Outcome.OVER_LIMIT
             val have = part.length()
             // 逐跳校验 host 的内联重定向跟随：instanceFollowRedirects=false，每跳验 Location 目标过
-            // isTrustedApkUrl 白名单，防被劫持源把包 302 指任意主机；Range 逐跳保留（续传语义不变）。
+            // isTrustedUrl 白名单，防被劫持源把包 302 指任意主机；Range 逐跳保留（续传语义不变）。
             var cur = url
             var hops = 0
             while (true) {
-                if (!isTrustedApkUrl(cur)) return Outcome.FAILED
+                if (!isTrustedUrl(cur)) return Outcome.FAILED
                 conn = URL(cur).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
@@ -526,18 +542,19 @@ object UpdateChecker {
         null
     }
 
-    /** 闸三：归档 versionCode ≥ 当前安装（防镜像/CDN 未更新导致回滚） */
+    /** 闸三：归档 versionCode 须严格大于当前安装（防镜像/CDN 未更新导致回滚；同号重打包同样拒收） */
     fun notOlder(context: Context, apk: File): Boolean = try {
         val archive = archiveInfo(context, apk) ?: return false
         val own = context.packageManager.getPackageInfo(context.packageName, 0)
         val archiveVc = versionCodeOf(archive)
         val ownVc = versionCodeOf(own)
-        if (archiveVc == ownVc) {
-            // 同 versionCode 照旧放行（保持 `>=` 兼容语义）：同号重打包可构成回滚面，记录告警；
-            // 待发布端补哈希后该面由 [download] 哈希闸兜住
-            Log.w(TAG, "notOlder: 归档与本机 versionCode 相同($ownVc)，同 versionCode 重打包存在回滚面，放行并告警")
-        }
-        archiveVc >= ownVc
+        // REVIEW-2026-12-14 #4：`>=` 收紧为严格 `>`。同 versionCode 重打包有回滚面，此前“放行+告警”
+        // 指望下载哈希闸兜底；哈希闸已 fail-closed 上线，无需再兼容同号覆盖，直接拒收。
+        // 发布演练的 update-test.apk 须带更高 versionCode 才能过闸。
+        if (archiveVc <= ownVc) {
+            Log.w(TAG, "notOlder: 归档 versionCode($archiveVc) ≤ 本机($ownVc)，同号重打包按回滚面拒收")
+            false
+        } else true
     } catch (_: Exception) {
         false
     }

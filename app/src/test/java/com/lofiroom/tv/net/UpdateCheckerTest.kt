@@ -57,4 +57,27 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.hasUpdate("1.0.1", "1"))
         assertFalse(UpdateChecker.hasUpdate("1.0", "1"))     // 缺段补 0 比较
     }
+
+    // ── isTrustedUrl：网络请求目标白名单（REVIEW-2026-12-14 #2）──
+
+    @Test
+    fun isTrustedUrl_allows_github_family_and_mirror() {
+        // GitHub 控制的域（含子域）+ 本项目 R2 镜像桶 host 放行
+        assertTrue(UpdateChecker.isTrustedUrl("https://github.com/ycyx1994/lofi-room/releases/download/v1/lofiroom-latest.apk"))
+        assertTrue(UpdateChecker.isTrustedUrl("https://objects.githubusercontent.com/github-production-release-asset-2/x.apk"))
+        assertTrue(UpdateChecker.isTrustedUrl("https://api.github.com/repos/ycyx1994/lofi-room/releases/latest"))
+        assertTrue(UpdateChecker.isTrustedUrl("https://pub-099f4cba787b49ee8c5b91f97b51bb2b.r2.dev/lofiroom/lofiroom-latest.apk"))
+    }
+
+    @Test
+    fun isTrustedUrl_rejects_wrong_host_scheme_and_port() {
+        assertFalse(UpdateChecker.isTrustedUrl("http://github.com/a.apk"))          // 明文拒
+        assertFalse(UpdateChecker.isTrustedUrl("https://evil.com/a.apk"))           // 任意域拒
+        assertFalse(UpdateChecker.isTrustedUrl("https://github.com.evil.com/a.apk")) // 尾缀伪装拒
+        assertFalse(UpdateChecker.isTrustedUrl("https://evil-github.com/a.apk"))     // 前缀伪装拒
+        assertFalse(UpdateChecker.isTrustedUrl("https://github.com:8443/a.apk"))     // 非默认端口拒
+        // r2.dev 任意外人可建桶：只信本项目镜像 host，别的桶域不放行
+        assertFalse(UpdateChecker.isTrustedUrl("https://pub-0123456789abcdef0123456789abcdef.r2.dev/lofiroom/a.apk"))
+        assertFalse(UpdateChecker.isTrustedUrl("not a url"))
+    }
 }

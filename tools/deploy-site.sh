@@ -16,6 +16,15 @@ set -euo pipefail
 TAG="${1:?用法: tools/deploy-site.sh v1.9}"
 VERSION="${TAG#v}"
 
+# ── TAG ↔ 本地 checkout 版本一致（REVIEW-2026-12-14 #5）：app/build.gradle.kts 是版本唯一来源，
+#    不一致多半是「检出停在新版本、却要部署旧 tag」，meta.txt 的 versionCode 会与 $TAG 错位。
+#    确要强制：ALLOW_STALE_TAG=1 tools/deploy-site.sh vX.Y（错位风险自担）
+VN="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+if [[ -n "$VN" && "$VN" != "$VERSION" && "${ALLOW_STALE_TAG:-0}" != "1" ]]; then
+  echo "检出 versionName($VN) ≠ 部署 TAG($TAG)：先切到 $TAG 对应检出再部署，或 ALLOW_STALE_TAG=1 强制" >&2
+  exit 1
+fi
+
 # ── 脏树前置校验：脏树（未提交改动）出的本地包 ≠ CI 包，优先上传本地 APK 会把未入库
 #    的脏资源（如误删/重复壁纸）打进 R2 镜像 —— REVIEW-2026-11-20.md P1-1 教训。
 #    要带改动部署，先提交或 stash；确要强制跳过：ALLOW_DIRTY=1 tools/deploy-site.sh vX.Y
@@ -81,7 +90,20 @@ fi
 #    其次本地 release 产物（仅当 Release 尚未就绪时兜底）。本地包≠CI 包会让 R2 与 GitHub 两渠道
 #    .sha256 不一致 → UpdateChecker 跨渠道哈希误杀（R2 挂了走 GitHub 兜底时被哈希闸拒装）。
 need_cmd curl
-if curl -fL -o "$WORK/lofiroom-latest.apk" \
+# ── TAG ↔ GitHub latest Release 一致（REVIEW-2026-12-14 #5）：lofiroom-latest.apk 直链恒指向最新
+#    Release，重刷旧 tag 会错拿新版 APK（version.txt 却写旧版本）→ 更新判定/哈希错乱。有 gh 才校验。
+if command -v gh >/dev/null 2>&1; then
+  LATEST_TAG="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+  if [[ -z "$LATEST_TAG" ]]; then
+    echo "⚠ gh 查不到 latest Release（网络？），跳过 TAG ↔ latest 校验" >&2
+  elif [[ "$LATEST_TAG" != "$TAG" && "${ALLOW_STALE_TAG:-0}" != "1" ]]; then
+    echo "GitHub latest Release 是 $LATEST_TAG ≠ 部署 TAG $TAG：latest 直链会取到别的版本，中止（确要重刷旧 tag：ALLOW_STALE_TAG=1）" >&2
+    exit 1
+  fi
+else
+  echo "⚠ 无 gh CLI，跳过 TAG ↔ latest 校验" >&2
+fi
+if curl -fL --connect-timeout 20 --max-time 900 -o "$WORK/lofiroom-latest.apk" \
      "https://github.com/ycyx1994/lofi-room/releases/latest/download/lofiroom-latest.apk"; then
   echo "APK 取自 GitHub Release（CI 出包，与 GitHub 渠道同源，哈希一致）"
 elif [[ -f app/build/outputs/apk/release/app-release.apk ]]; then
@@ -142,4 +164,9 @@ case "$UPLOAD_METHOD" in
     ;;
 esac
 
-echo "已部署 $TAG → https://$MIRROR_HOST$MIRROR_DIR/  version.txt=$(cat "$WORK/version.txt")"
+DEST="https://$MIRROR_HOST$MIRROR_DIR/"
+if [[ "$MIRROR_HOST" == "[MIRROR_HOST]" ]]; then
+  DEST="镜像（MIRROR_HOST 未配置，UPLOAD_METHOD=$UPLOAD_METHOD）"
+fi
+echo "已部署 $TAG → $DEST  version.txt=$VERSION"
+echo "sha256=$APK_SHA256"

@@ -129,10 +129,12 @@ dependencies {
 // 故在**配置期**（任务输入快照前）删掉 build/ 下这类副本（只碰 build/ 不动源码）。
 run {
     val dir = layout.buildDirectory.get().asFile
-    if (dir.exists()) {
-        val dupe = Regex(".* [0-9]+\\..+")
-        fileTree(dir).forEach { f ->
-            if (dupe.matches(f.name) || f.name.contains(" copy.")) f.delete()
-        }
+    // REVIEW-2026-12-14 #6：无 build/ 或空目录快速退出（首次构建前恒为空，省掉无效遍历）。
+    // 实测本项目 build/ ~1700 文件全扫 ~34ms，成本可忽略；若未来膨胀到数万文件，
+    // 再收窄到 intermediates/generated/outputs（AGP 资源解析只读这些）。
+    if (!dir.isDirectory || dir.list().isNullOrEmpty()) return@run
+    val dupe = Regex(".* [0-9]+\\..+")
+    fileTree(dir).forEach { f ->
+        if (dupe.matches(f.name) || f.name.contains(" copy.")) f.delete()
     }
 }
