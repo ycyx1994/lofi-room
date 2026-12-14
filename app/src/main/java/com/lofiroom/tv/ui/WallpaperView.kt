@@ -292,6 +292,9 @@ class WallpaperView @JvmOverloads constructor(
                 current = bmp
                 onWallpaperChange?.invoke(index, names.size)
                 invalidate()
+                // P2-1：首图上屏即拉回全帧率起推镜，别等静止段延后心跳
+                //（冷启动 doFrame 在解码完成前已进 idle 睡 30s，醒来 progress≈0.5 会跳变）
+                kickFrameNow()
             }
         }
     }
