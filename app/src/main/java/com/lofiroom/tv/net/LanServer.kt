@@ -126,93 +126,71 @@ class LanServer(
         val method = session.method
 
         if (method == Method.OPTIONS) return corsPreflight()
-        // P2-1 跨站写闸：POST/PATCH/DELETE 的 Origin/Referer 必须等于本站源（防恶意网页借用户浏览器改库）
-        if (method == Method.POST || method == Method.PATCH || method == Method.DELETE) {
-            if (!sameOriginOk(session)) return json(Status.FORBIDDEN, JSONObject().put("error", "forbidden"))
-        }
-        if (path.isEmpty() && method == Method.GET) {
-            host.onManagerOpened() // 扫码进入管理页 → 通知 UI 收起菜单/二维码遮罩
-            return indexHtml()
-        }
-
-        val seg = path.split('/')
-        // api/thumbs/wall/{id}
-        if (seg.size == 4 && seg[0] == "api" && seg[1] == "thumbs" && seg[2] == "wall" && method == Method.GET) {
-            return thumb(seg[3].toIntOrNull() ?: return bad("id 无效"))
-        }
-        when {
-            path == "api/state" && method == Method.GET -> return state()
-            path == "api/export" && method == Method.GET -> return export(session)
-            path == "api/import" && method == Method.POST -> return importBackup(session)
-            path == "api/wallpapers" && method == Method.GET -> return wallpapers()
-            path == "api/wallpapers" && method == Method.POST -> return uploadWallpaper(session)
-            path == "api/tracks" && method == Method.GET -> return tracks()
-            path == "api/tracks" && method == Method.POST -> return uploadTrack(session)
-        }
-        // api/wallpapers/{id}/apply · api/wallpapers/{id} · api/tracks/{id}[/play|/move]
-        if (seg.size >= 3 && seg[0] == "api") {
-            val id = seg[2].toIntOrNull() ?: return bad("id 无效")
-            return when {
-                seg[1] == "wallpapers" && seg.size == 4 && seg[3] == "apply" && method == Method.POST -> {
-                    if (id !in CustomLibrary.wallpaperNames.indices) bad("id 越界")
-                    else {
-                        host.applyWallpaper(id)
-                        ok()
-                    }
-                }
-
-                seg[1] == "wallpapers" && seg.size == 3 && method == Method.DELETE -> {
-                    if (CustomLibrary.removeWallpaper(id)) ok() else bad("仅可删除自定义背景")
-                }
-
-                seg[1] == "tracks" && seg.size == 4 && seg[3] == "play" && method == Method.POST -> {
-                    if (id !in CustomLibrary.tracks.indices) bad("id 越界")
-                    else {
-                        host.playTrack(id)
-                        ok()
-                    }
-                }
-
-                seg[1] == "tracks" && seg.size == 4 && seg[3] == "move" && method == Method.POST -> {
-                    val dir = session.parms["dir"]?.toIntOrNull() ?: return bad("缺少 dir")
-                    if (CustomLibrary.moveTrack(id, dir)) ok() else bad("仅可移动自定义曲目")
-                }
-
-                seg[1] == "tracks" && seg.size == 3 && method == Method.PATCH -> {
-                    // P2：title/sub 限长 200（超长截断），防 MB 级字符串灌进 meta.json
-                    val title = (session.parms["title"] ?: "").take(MAX_TEXT_LEN)
-                    val sub = (session.parms["sub"] ?: "").take(MAX_TEXT_LEN)
-                    if (CustomLibrary.renameTrack(id, title, sub)) ok() else bad("仅可重命名自定义曲目")
-                }
-
-                seg[1] == "tracks" && seg.size == 3 && method == Method.DELETE -> {
-                    if (CustomLibrary.removeTrack(id)) ok() else bad("仅可删除自定义曲目")
-                }
-
-                else -> plain(Status.NOT_FOUND, "not found")
+        // P2-1 跨站写闸：写方法（POST/PATCH/DELETE）的 Origin/Referer 必须等于本站源（防恶意网页借用户浏览器改库）；
+        // 方法集合与同源判定抽纯逻辑（#9 HttpGuard），可 JVM 单测
+        if (HttpGuard.needsCsrf(method.name)) {
+            if (!HttpGuard.sameOrigin(session.headers["host"], session.headers["origin"], session.headers["referer"])) {
+                return json(Status.FORBIDDEN, JSONObject().put("error", "forbidden"))
             }
         }
-        return plain(Status.NOT_FOUND, "not found")
+        // 路由分类抽纯逻辑（#9 ApiRoute）：(path, method) → Route，与原分支逐条对应；
+        // 副作用（H5 回调/读写库/参数校验）留在本分发
+        return when (val r = ApiRoute.classify(path, method.name)) {
+            is ApiRoute.Route.Index -> {
+                host.onManagerOpened() // 扫码进入管理页 → 通知 UI 收起菜单/二维码遮罩
+                indexHtml()
+            }
+
+            is ApiRoute.Route.Thumb -> thumb(r.id)
+            ApiRoute.Route.State -> state()
+            ApiRoute.Route.Export -> export(session)
+            ApiRoute.Route.Import -> importBackup(session)
+            ApiRoute.Route.Wallpapers -> wallpapers()
+            ApiRoute.Route.UploadWall -> uploadWallpaper(session)
+            ApiRoute.Route.Tracks -> tracks()
+            ApiRoute.Route.UploadTrack -> uploadTrack(session)
+            is ApiRoute.Route.ApplyWall -> {
+                if (r.id !in CustomLibrary.wallpaperNames.indices) bad("id 越界")
+                else {
+                    host.applyWallpaper(r.id)
+                    ok()
+                }
+            }
+
+            is ApiRoute.Route.DeleteWall ->
+                if (CustomLibrary.removeWallpaper(r.id)) ok() else bad("仅可删除自定义背景")
+
+            is ApiRoute.Route.PlayTrack -> {
+                if (r.id !in CustomLibrary.tracks.indices) bad("id 越界")
+                else {
+                    host.playTrack(r.id)
+                    ok()
+                }
+            }
+
+            is ApiRoute.Route.MoveTrack -> {
+                val dir = session.parms["dir"]?.toIntOrNull() ?: return bad("缺少 dir")
+                if (CustomLibrary.moveTrack(r.id, dir)) ok() else bad("仅可移动自定义曲目")
+            }
+
+            is ApiRoute.Route.RenameTrack -> {
+                // P2：title/sub 限长 200（超长截断），防 MB 级字符串灌进 meta.json
+                val title = (session.parms["title"] ?: "").take(MAX_TEXT_LEN)
+                val sub = (session.parms["sub"] ?: "").take(MAX_TEXT_LEN)
+                if (CustomLibrary.renameTrack(r.id, title, sub)) ok() else bad("仅可重命名自定义曲目")
+            }
+
+            is ApiRoute.Route.DeleteTrack ->
+                if (CustomLibrary.removeTrack(r.id)) ok() else bad("仅可删除自定义曲目")
+
+            ApiRoute.Route.BadId -> bad("id 无效")
+            ApiRoute.Route.NotFound -> plain(Status.NOT_FOUND, "not found")
+        }
     }
 
     // ── 跨站请求闸（P2-1）──────────────────────────────────
 
-    /** 从完整 URL 提取 scheme://authority（Referer 是整条 URL，要先摘源再比对） */
-    private val originFromUrl = Regex("^https?://[^/?#]+", RegexOption.IGNORE_CASE)
-
-    /**
-     * P2-1 写方法跨站闸：Origin（有则优先）或 Referer 的源必须等于本站源（http://<Host 头>）。
-     * - 恶意网页的请求带对方 Origin/Referer → 拒（CSRF：借用户浏览器 POST/DELETE/PATCH 改库）；
-     * - "null" 等不透明源按不匹配拒绝；
-     * - 两者皆无 = 非浏览器客户端（curl 等脚本），无 CSRF 面，放行——URL token 仍是必过凭证。
-     */
-    private fun sameOriginOk(session: IHTTPSession): Boolean {
-        val self = "http://${session.headers["host"] ?: return false}"
-        val origin = session.headers["origin"]
-        if (origin != null) return origin.equals(self, ignoreCase = true)
-        val referer = session.headers["referer"] ?: return true
-        return originFromUrl.find(referer.trim())?.value.equals(self, ignoreCase = true)
-    }
+    /** 同源判定/写方法集合已抽纯函数 HttpGuard（#9）：sameOrigin(host, origin, referer) + needsCsrf(method) */
 
     // ── 页面 / 状态 ────────────────────────────────────────
 

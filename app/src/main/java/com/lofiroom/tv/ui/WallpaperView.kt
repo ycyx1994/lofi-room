@@ -90,11 +90,8 @@ class WallpaperView @JvmOverloads constructor(
      */
     private fun postIdleFrame(elapsed: Long) {
         if (framePending) return
-        val delayMs = when {
-            switchAtMs > 0 && autoRotate && elapsed < holdMs ->
-                (holdMs - elapsed).coerceIn(IDLE_MIN_MS, IDLE_MAX_MS) // 睡到 autoRotate 到点附近
-            else -> IDLE_MAX_MS                                      // 无定时事件：只留兜底心跳
-        }
+        // #8 抽纯逻辑：autoRotate 待触发睡到到点附近（夹 [IDLE_MIN_MS, IDLE_MAX_MS]），无定时事件只留兜底心跳
+        val delayMs = WallpaperSwitchLogic.idleDelayMs(switchAtMs, autoRotate, elapsed, holdMs, IDLE_MIN_MS, IDLE_MAX_MS)
         framePending = true
         Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delayMs)
     }
@@ -179,54 +176,55 @@ class WallpaperView @JvmOverloads constructor(
     /** #14 手动切到指定壁纸（溶解过渡），并重置自动切换计时；force 时允许重画同一张（reload 兜底） */
     fun show(target: Int, force: Boolean = false) {
         // #24 应用竞态补救：上传刚落盘时 names 还是旧列表，目标越界不再静默丢弃——暂存后等 reload 补发
-        if (target !in names.indices) {
-            pendingShow = target
-            reload()
-            return
+        // 入口决策抽纯逻辑（#8）：越界暂存补发 > 溶解中暂存 > 同图早退（#25 带 current 条件）> 成交
+        when (WallpaperSwitchLogic.showEntry(target, names.size, index, current != null, advancing, force)) {
+            WallpaperSwitchLogic.ShowEntry.STASH_RELOAD -> {
+                pendingShow = target
+                reload()
+                return
+            }
+            WallpaperSwitchLogic.ShowEntry.STASH_FINISH -> {
+                pendingShow = target // 溶解进行中：本轮收尾 replayPending 补发
+                return
+            }
+            WallpaperSwitchLogic.ShowEntry.SAME -> {
+                pendingShow = -1 // 已经是这张：最新意图即取消更早的暂存
+                return
+            }
+            WallpaperSwitchLogic.ShowEntry.PROCEED -> {
+                pendingShow = -1 // 成交的 show 是最新意图，作废更早的暂存
+                advancing = true
+            }
         }
-        if (advancing) {
-            pendingShow = target // 溶解进行中：本轮收尾 replayPending 补发
-            return
-        }
-        if (!force && target == index && current != null) { // #25 带 current 条件：首图全坏后 index 停在 0 时不再误判"已经是这张"
-            pendingShow = -1 // 已经是这张：最新意图即取消更早的暂存
-            return
-        }
-        pendingShow = -1 // 成交的 show 是最新意图，作废更早的暂存
-        advancing = true
         val list = names // 主线程捕获快照，后台线程不读 names
         val submitted = submit {
-            // #25 坏图跳过：目标解不开就顺着列表继续试一轮，全都解不开才放弃校正。
+            // #25 坏图跳过（#8 抽纯逻辑 firstDecoded）：目标解不开就顺着列表继续试一轮，全都解不开才放弃校正。
             // 否则长按切换撞上坏文件时 appliedWallState 被 P1 校正弹回，下一按又算出同一目标——"换不过去"
-            var t = target
-            var bmp: Bitmap? = null
-            var tried = 0
-            while (bmp == null && tried < list.size) {
-                bmp = decode(list[t])
-                if (bmp == null) {
-                    t = (t + 1) % list.size
-                    tried++
-                }
-            }
-            val applied = if (bmp != null) t else target // 实际落点；全坏时保持原目标用于收尾校正
+            val hit = WallpaperSwitchLogic.firstDecoded(list, target) { decode(it) }
+            val bmp = hit?.second
+            val applied = hit?.first ?: target // 实际落点；全坏时保持原目标用于收尾校正
             post {
                 advancing = false
-                // #24 收尾时若已有更新的应用意图，本次结果作废改道（新图未上屏可直接回收）
+                // #24/#25 收尾决策抽纯逻辑（#8）：改道 > 停止 > 失败校正 > 上屏
                 val p = pendingShow
-                if (p == applied) pendingShow = -1
-                if (running && p >= 0 && p != applied && p in names.indices) {
-                    if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle()
-                    pendingShow = -1
-                    show(p)
-                    return@post
-                }
-                if (!running) {
-                    if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle() // 放弃：未上屏即回收，防泄漏
-                    return@post
-                }
-                if (bmp == null) {
-                    onWallpaperChange?.invoke(index, names.size) // P1：解码失败回校正回调，撤销调用方的乐观置位
-                    return@post
+                val fin = WallpaperSwitchLogic.showFinish(running, p, applied, bmp != null, names.size)
+                if (fin.clearPending) pendingShow = -1
+                when (fin.action) {
+                    // #24 收尾时若已有更新的应用意图，本次结果作废改道（新图未上屏可直接回收）
+                    WallpaperSwitchLogic.FinishAction.REDIRECT -> {
+                        if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle()
+                        show(fin.redirectTarget)
+                        return@post
+                    }
+                    WallpaperSwitchLogic.FinishAction.ABANDON -> {
+                        if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle() // 放弃：未上屏即回收，防泄漏
+                        return@post
+                    }
+                    WallpaperSwitchLogic.FinishAction.CORRECT -> {
+                        onWallpaperChange?.invoke(index, names.size) // P1：解码失败回校正回调，撤销调用方的乐观置位
+                        return@post
+                    }
+                    WallpaperSwitchLogic.FinishAction.DISPLAY -> Unit
                 }
                 // #22 推镜接续：旧图从真实进度续行，新图从旧图此刻缩放出发，消除切换跳变
                 prevBaseP = ((System.currentTimeMillis() - switchAtMs).coerceAtLeast(0L)
@@ -253,11 +251,12 @@ class WallpaperView @JvmOverloads constructor(
     private fun replayPending() {
         val t = pendingShow
         pendingShow = -1 // 无论成败都清空：目标仍不在列表（已删除/非法）即作废，防旧意图在后续 reload 时误切
-        if (t < 0 || t !in names.indices) {
-            if (t >= 0) onWallpaperChange?.invoke(index, names.size) // P1：应用意图被作废时同步校正，防金框停在不存在的目标上
-            return // 没有暂存或列表还没到位
+        when (WallpaperSwitchLogic.replay(t, names.size)) { // #8 决策抽纯逻辑
+            WallpaperSwitchLogic.ReplayAction.NONE -> Unit // 没有暂存或列表还没到位
+            WallpaperSwitchLogic.ReplayAction.CORRECT ->
+                onWallpaperChange?.invoke(index, names.size) // P1：应用意图被作废时同步校正，防金框停在不存在的目标上
+            WallpaperSwitchLogic.ReplayAction.SHOW -> show(t)
         }
-        show(t)
     }
 
     private fun loadList() {
@@ -266,17 +265,11 @@ class WallpaperView @JvmOverloads constructor(
             // #23 走合并库：内置 assets + 自定义 custom/（命名约定见 CustomLibrary）
             val found = CustomLibrary.wallpaperNames
             // #9 跳过排在前面的坏文件，找到第一张能解码的（从 startIndex 起找，支持记忆的默认图）
-            // #25 环形扫一圈：旧逻辑只向尾部扫，startIndex 靠后时尾部连续坏文件会整库找不到首图黑屏
-            var start = startIndex.coerceIn(0, (found.size - 1).coerceAtLeast(0))
-            var bmp: Bitmap? = null
-            var tried = 0
-            while (bmp == null && tried < found.size) {
-                bmp = decode(found[start])
-                if (bmp == null) {
-                    start = (start + 1) % found.size
-                    tried++
-                }
-            }
+            // #25 环形扫一圈（#8 抽纯逻辑 firstDecoded）：旧逻辑只向尾部扫，startIndex 靠后时尾部连续坏文件会整库找不到首图黑屏
+            val start = startIndex.coerceIn(0, (found.size - 1).coerceAtLeast(0))
+            val hit = WallpaperSwitchLogic.firstDecoded(found, start) { decode(it) }
+            val bmp = hit?.second
+            val firstIndex = hit?.first ?: start
             post {
                 if (!running) {
                     if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle() // 放弃：未上屏即回收，防泄漏
@@ -288,7 +281,7 @@ class WallpaperView @JvmOverloads constructor(
                 switchAtMs = System.currentTimeMillis()
                 replayPending() // #24 首载完成：补发启动期间暂存的应用意图
                 if (bmp == null) return@post
-                index = start
+                index = firstIndex
                 current = bmp
                 onWallpaperChange?.invoke(index, names.size)
                 invalidate()
@@ -305,39 +298,37 @@ class WallpaperView @JvmOverloads constructor(
         val list = names // 主线程捕获快照，后台线程不读 names
         val next = (index + 1) % list.size
         val submitted = submit {
-            // #25 坏图跳过：从 next 起继续试，最多一圈；找到能解码的才落点。
+            // #25 坏图跳过（#8 抽纯逻辑 firstDecoded）：从 next 起继续试，最多一圈；找到能解码的才落点。
             // 旧逻辑失败也 index=next 会把 index 指向解不开的图，之后 show(target==index) 提前
             // return 成死区（该图永远选不中）；现在 index 只在真上屏时移动
-            var cand = next
-            var bmp: Bitmap? = null
-            var tried = 0
-            while (bmp == null && tried < list.size) {
-                bmp = decode(list[cand])
-                if (bmp == null) {
-                    cand = (cand + 1) % list.size
-                    tried++
-                }
-            }
+            val hit = WallpaperSwitchLogic.firstDecoded(list, next) { decode(it) }
+            val bmp = hit?.second
+            val cand = hit?.first ?: next
             post {
                 advancing = false // #1 无论成败都复位标志
-                // #24 自动轮播收尾时若已有用户应用意图，让位改道（新图未上屏可直接回收）
+                // #24/#9 收尾决策抽纯逻辑（#8）：改道 > 停止 > 失败退避 > 上屏
                 val t = pendingShow
-                if (running && t >= 0 && t in names.indices) {
-                    if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle()
-                    pendingShow = -1
-                    show(t)
-                    return@post
-                }
-                if (!running) {
-                    if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle() // 放弃：未上屏即回收，防泄漏
-                    return@post
-                }
-                if (bmp == null) {
-                    failStreak++
-                    // #9 整轮全失败则退避 holdMs，防止坏资产导致忙循环
-                    if (failStreak >= names.size) switchAtMs = System.currentTimeMillis()
-                    onWallpaperChange?.invoke(index, names.size) // P1：失败也同步外部状态，防金框/基准漂移
-                    return@post
+                val fin = WallpaperSwitchLogic.advanceFinish(running, t, bmp != null, failStreak, names.size)
+                if (fin.clearPending) pendingShow = -1
+                when (fin.action) {
+                    // #24 自动轮播收尾时若已有用户应用意图，让位改道（新图未上屏可直接回收）
+                    WallpaperSwitchLogic.AdvanceAction.REDIRECT -> {
+                        if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle()
+                        show(fin.redirectTarget)
+                        return@post
+                    }
+                    WallpaperSwitchLogic.AdvanceAction.ABANDON -> {
+                        if (bmp != null && bmp !== current && bmp !== previous) bmp.recycle() // 放弃：未上屏即回收，防泄漏
+                        return@post
+                    }
+                    WallpaperSwitchLogic.AdvanceAction.FAIL -> {
+                        failStreak++
+                        // #9 整轮全失败则退避 holdMs，防止坏资产导致忙循环
+                        if (fin.backoff) switchAtMs = System.currentTimeMillis()
+                        onWallpaperChange?.invoke(index, names.size) // P1：失败也同步外部状态，防金框/基准漂移
+                        return@post
+                    }
+                    WallpaperSwitchLogic.AdvanceAction.DISPLAY -> Unit
                 }
                 failStreak = 0
                 index = cand // #25 与 show() 同：只在真上屏时移动，落点是跳过后实际显示的那张
